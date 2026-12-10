@@ -46,15 +46,14 @@ echo "---------------------------------------------------"
 echo "Fetching details for Playlist ID: $playListId"
 echo "---------------------------------------------------"
 
-# Fetch data from the new API
-# We capture the output into a variable to parse it locally
-response=$(curl --silent --location 'https://ytplaylist-len.sharats.dev/' \
-    --header 'Content-Type: application/x-www-form-urlencoded' \
-    --data-urlencode "search_string=$cleanUrl" \
-    --data-urlencode 'range_start=' \
-    --data-urlencode 'range_end=' \
-    --data-urlencode 'custom_speed=' \
-    --data-urlencode 'youtube_api=')
+# Fetch data from the ytplaylistlength.one JSON API
+response=$(curl --silent --show-error --max-time 60 'https://ytplaylistlength.one/api/calculate' \
+    --form-string "search_string=$cleanUrl" \
+    --form-string 'range_start=1' \
+    --form-string 'range_end=1000' \
+    --form-string 'custom_speed=' \
+    --form-string 'youtube_api=' \
+    --form-string 'force_refresh=')
 
 # Check if curl failed (empty response)
 if [ -z "$response" ]; then
@@ -62,24 +61,33 @@ if [ -z "$response" ]; then
     exit 1
 fi
 
-# Parse the HTML output
-# 1. sed: cleans up the specific HTML tags (<p> and </div> etc)
-# 2. grep: filters only the lines containing relevant info
-# 3. sed: removes leading/trailing whitespace and HTML entities if any
+# Check that we got JSON back, and that the API reports success
+if ! jq -e . >/dev/null 2>&1 <<< "$response"; then
+    echo "Error: Unexpected (non-JSON) response from server (is jq installed?)."
+    exit 1
+fi
 
-echo "$response" | \
-sed -n 's/<[^>]*>//g; p' | \
-grep -E "Playlist :|Creator :|Video count :|Average video length :|Total length :|At [0-9.]+" | \
-sed -e 's/^[ \t]*//' | \
-while read -r line; do
-    # Formatting: Make the Labels Bold (using ANSI escape codes)
-    if [[ "$line" == *"Playlist :"* ]]; then
-        echo -e "\033[1;34m$line\033[0m" # Blue for Title
-    elif [[ "$line" == *"Total length :"* ]]; then
-        echo -e "\033[1;32m$line\033[0m" # Green for Total Length
-    else
-        echo "$line"
-    fi
-done
+if ! jq -e '.success and (.results | length > 0)' >/dev/null <<< "$response"; then
+    echo "Error: $(jq -r '.error // "Unknown error from server."' <<< "$response")"
+    exit 1
+fi
+
+# Print the details: blue playlist title, green total length
+jq -r '
+    def clean: tostring | gsub("[[:cntrl:]]"; "");
+    def pad: tostring | if length < 2 then "0" + . else . end;
+    def hms: floor | "\(. / 3600 | floor)h \(. % 3600 / 60 | floor | pad)m \(. % 60 | pad)s";
+    .results[0]
+    | "\u001b[1;34mPlaylist : \(.title | clean)\u001b[0m",
+      "Creator : \(.creator | clean)",
+      "Video count : \(.consideredCount)"
+          + (if .unavailableCount > 0 then " (\(.unavailableCount) unavailable)" else "" end),
+      (if .isTruncated then "Warning: only part of the playlist (\(.fetchedVideoCount) of \(.videoCount) videos) was counted" else empty end),
+      (if .consideredCount > 0 then "Average video length : \(.totalSeconds / .consideredCount | hms)" else empty end),
+      "\u001b[1;32mTotal length : \(.totalDuration | clean)\u001b[0m",
+      (.speeds | to_entries | sort_by(.key | tonumber) | .[]
+          | select(.key != "1")
+          | "At \(.key)x : \(.value | clean)")
+' <<< "$response"
 
 echo "---------------------------------------------------"
